@@ -17,6 +17,7 @@ import androidx.lifecycle.LifecycleService
 import com.kal.hereme.R
 import com.kal.hereme.core.EntryType
 import com.kal.hereme.core.Money
+import com.kal.hereme.core.SeverityScale
 import com.kal.hereme.data.AppSettings
 import com.kal.hereme.data.BalanceRepository
 import com.kal.hereme.data.BalanceSnapshot
@@ -46,6 +47,7 @@ class OverlayService : LifecycleService() {
     private lateinit var binding: OverlayBubbleBinding
     private lateinit var layoutParams: WindowManager.LayoutParams
     private lateinit var animator: BubbleAnimator
+    private lateinit var effects: SeverityEffectController
     private lateinit var repository: BalanceRepository
     private lateinit var settingsStore: SettingsStore
 
@@ -90,6 +92,7 @@ class OverlayService : LifecycleService() {
             drainChipColor = ContextCompat.getColor(this, R.color.drain_chip),
             gainChipColor = ContextCompat.getColor(this, R.color.gain_chip),
         )
+        effects = SeverityEffectController(this, Haptics(this))
 
         layoutParams = buildLayoutParams()
         wireInteractions()
@@ -112,6 +115,7 @@ class OverlayService : LifecycleService() {
     override fun onDestroy() {
         undoJob?.cancel()
         if (::animator.isInitialized) animator.cancel()
+        if (::effects.isInitialized) effects.remove()
         removeBubble()
         super.onDestroy()
     }
@@ -380,6 +384,21 @@ class OverlayService : LifecycleService() {
 
         // First emission after the service starts is history, not news.
         if (previous == null || entry.id <= previous) return
+
+        // The spectacle: a severity effect fires once, when money actually leaves and the
+        // bubble is on screen to be seen. Reconciles and the opening balance are excluded —
+        // those are bookkeeping, not a spend.
+        val spent = entry.delta.isNegative && entry.type in SPEND_TYPES
+        if (spent && binding.root.visibility == View.VISIBLE) {
+            val (ex, ey) = bubbleCenter()
+            effects.play(
+                SeverityScale.of(entry.delta.absolute),
+                ex,
+                ey,
+                settings.hapticsEnabled,
+            )
+        }
+
         if (entry.type != EntryType.AUTO_PAYMENT) return
 
         binding.lastEntryText.text = describe(entry)
@@ -394,6 +413,14 @@ class OverlayService : LifecycleService() {
             binding.undoButton.visibility = View.GONE
             setExpanded(false)
         }
+    }
+
+    /** Screen-space centre of the bubble pill, where severity effects are anchored. */
+    private fun bubbleCenter(): Pair<Float, Float> {
+        val scale = settings.bubbleScale
+        val w = (if (binding.pill.width > 0) binding.pill.width else binding.root.width) * scale
+        val h = (if (binding.pill.height > 0) binding.pill.height else binding.root.height) * scale
+        return (layoutParams.x + w / 2f) to (layoutParams.y + h / 2f)
     }
 
     private fun describe(entry: LedgerEntryEntity): String {
@@ -415,6 +442,9 @@ class OverlayService : LifecycleService() {
 
         private const val UNDO_WINDOW_MILLIS = 10_000L
         private const val FOREGROUND_POLL_MILLIS = 1_000L
+
+        /** Entry types that count as a spend worth a severity effect. */
+        private val SPEND_TYPES = setOf(EntryType.AUTO_PAYMENT, EntryType.MANUAL, EntryType.CASH)
 
         fun start(context: Context) {
             val intent = Intent(context, OverlayService::class.java)
