@@ -8,6 +8,8 @@ data class ParsedPayment(
     val counterparty: String?,
     val sourcePackage: String,
     val confidence: Float,
+    /** The bank's transaction reference (UPI ref / RRN / UTR), when the message has one. */
+    val reference: String? = null,
 ) {
     /** Signed change to apply to the balance. */
     val delta: Paise
@@ -191,6 +193,7 @@ object PaymentParser {
             counterparty = extractCounterparty(blob, from = amountMatch.range.last + 1),
             sourcePackage = sourcePackage,
             confidence = confidence,
+            reference = TransactionRef.extract(blob),
         )
     }
 

@@ -3,11 +3,16 @@ package com.kal.hereme.service
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import androidx.core.app.NotificationCompat
-import com.kal.hereme.core.DedupeWindow
+import com.kal.hereme.core.Direction
+import com.kal.hereme.core.DuplicateDetector
+import com.kal.hereme.core.DuplicateMatch
+import com.kal.hereme.core.DuplicateReason
 import com.kal.hereme.core.EntryType
 import com.kal.hereme.core.Money
 import com.kal.hereme.core.PaymentParser
+import com.kal.hereme.core.SeenTransaction
 import com.kal.hereme.data.AppSettings
+import com.kal.hereme.data.BalanceRepository
 import com.kal.hereme.hereMe
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -15,6 +20,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /**
  * Where the balance learns that money moved.
@@ -28,16 +35,17 @@ import kotlinx.coroutines.launch
 class PaymentNotificationListener : NotificationListenerService() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val dedupe = DedupeWindow()
+
+    /**
+     * One notification at a time. The Messages copy and the Truecaller copy of a bank SMS
+     * arrive within milliseconds of each other; processed in parallel, both would check
+     * for duplicates before either had been saved, and both would count.
+     */
+    private val gate = Mutex()
 
     override fun onDestroy() {
         scope.cancel()
         super.onDestroy()
-    }
-
-    override fun onListenerDisconnected() {
-        dedupe.reset()
-        super.onListenerDisconnected()
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
@@ -52,12 +60,11 @@ class PaymentNotificationListener : NotificationListenerService() {
         val text = extras.getCharSequence(NotificationCompat.EXTRA_TEXT)?.toString()
         val bigText = extras.getCharSequence(NotificationCompat.EXTRA_BIG_TEXT)?.toString()
 
-        scope.launch { handle(packageName, notification.key, title, text, bigText) }
+        scope.launch { gate.withLock { handle(packageName, title, text, bigText) } }
     }
 
     private suspend fun handle(
         packageName: String,
-        notificationKey: String?,
         title: String?,
         text: String?,
         bigText: String?,
@@ -74,6 +81,18 @@ class PaymentNotificationListener : NotificationListenerService() {
 
         val payment = PaymentParser.parse(packageName, title, text, bigText)
 
+        // Has this transaction already been counted — from this app, another app, or a
+        // re-post? Checked against the database, so it holds across listener restarts.
+        val now = System.currentTimeMillis()
+        val duplicate = if (payment != null && watched) {
+            DuplicateDetector.check(
+                SeenTransaction(payment.reference, payment.amount, payment.direction, now),
+                app.repository.recentSeenTransactions(now),
+            )
+        } else {
+            null
+        }
+
         var applied = false
         val outcome: String = when {
             payment == null ->
@@ -83,8 +102,8 @@ class PaymentNotificationListener : NotificationListenerService() {
                 "Recognised ${direction(payment.direction)} ${Money.format(payment.amount)} — " +
                     "but this app isn't watched yet. Tap “Watch this app”."
 
-            !dedupe.accept(notificationKey, payment, System.currentTimeMillis()) ->
-                "Duplicate within 90s — ignored"
+            duplicate != null ->
+                describeDuplicate(duplicate, now)
 
             else -> {
                 app.repository.record(
@@ -104,6 +123,30 @@ class PaymentNotificationListener : NotificationListenerService() {
         app.repository.logNotification(packageName, title, text, bigText, outcome, applied)
     }
 
-    private fun direction(d: com.kal.hereme.core.Direction): String =
-        if (d == com.kal.hereme.core.Direction.DEBIT) "−" else "+"
+    private fun direction(d: Direction): String = if (d == Direction.DEBIT) "−" else "+"
+
+    /** Says why something was skipped, so the Debug tab explains every non-count. */
+    private fun describeDuplicate(match: DuplicateMatch, now: Long): String {
+        val prefix = BalanceRepository.DUPLICATE_OUTCOME_PREFIX
+        val original = match.original
+        val ago = ago(now - original.at)
+        return when (match.reason) {
+            DuplicateReason.SAME_REFERENCE ->
+                "$prefix — ref ${original.reference} was already counted $ago. Not counted again."
+
+            DuplicateReason.SAME_AMOUNT_RECENTLY ->
+                "$prefix — the same ${direction(original.direction)}${Money.format(original.amount)} " +
+                    "was counted $ago. Treated as the same payment, not counted again."
+        }
+    }
+
+    private fun ago(millis: Long): String {
+        val seconds = (millis / 1000L).coerceAtLeast(0L)
+        return when {
+            seconds < 90L -> "${seconds}s ago"
+            seconds < 90L * 60L -> "${seconds / 60L} min ago"
+            seconds < 48L * 3600L -> "${seconds / 3600L} h ago"
+            else -> "${seconds / 86400L} days ago"
+        }
+    }
 }

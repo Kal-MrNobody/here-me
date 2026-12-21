@@ -61,6 +61,12 @@ interface BalanceDao {
     @Query("DELETE FROM notification_log")
     suspend fun clearNotificationLog()
 
+    @Query("SELECT * FROM notification_log WHERE createdAt >= :since ORDER BY createdAt DESC")
+    suspend fun notificationLogSince(since: Long): List<NotificationLogEntity>
+
+    @Query("SELECT * FROM ledger_entries WHERE type = 'AUTO_PAYMENT' AND createdAt >= :since")
+    suspend fun autoPaymentsSince(since: Long): List<LedgerEntryEntity>
+
     @Query(
         "DELETE FROM notification_log WHERE id NOT IN " +
             "(SELECT id FROM notification_log ORDER BY createdAt DESC, id DESC LIMIT :keep)",

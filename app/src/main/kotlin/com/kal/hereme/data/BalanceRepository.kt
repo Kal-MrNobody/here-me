@@ -2,6 +2,11 @@ package com.kal.hereme.data
 
 import androidx.room.withTransaction
 import com.kal.hereme.core.EntryType
+import com.kal.hereme.core.Direction
+import com.kal.hereme.core.DuplicateDetector
+import com.kal.hereme.core.PaymentParser
+import com.kal.hereme.core.SeenTransaction
+import com.kal.hereme.core.TransactionRef
 import com.kal.hereme.core.Ledger
 import com.kal.hereme.core.Paise
 import com.kal.hereme.core.Staleness
@@ -75,6 +80,35 @@ class BalanceRepository(
     }
 
     suspend fun clearNotificationLog() = dao.clearNotificationLog()
+
+    /**
+     * Every transaction the app has already counted, or already recognised as a duplicate,
+     * over the last week. Rebuilt from the database each time rather than kept in memory,
+     * so it survives the phone killing and restarting the listener — which Indian OEM
+     * builds do constantly, and which is when an in-memory list would forget.
+     */
+    suspend fun recentSeenTransactions(now: Long): List<SeenTransaction> {
+        val since = now - DuplicateDetector.REFERENCE_MEMORY_MILLIS
+
+        val fromLog = dao.notificationLogSince(since)
+            .filter { it.applied || it.outcome.startsWith(DUPLICATE_OUTCOME_PREFIX) }
+            .mapNotNull { entry ->
+                PaymentParser.parse(entry.packageName, entry.title, entry.text, entry.bigText)
+                    ?.let { SeenTransaction(it.reference, it.amount, it.direction, entry.createdAt) }
+            }
+
+        // The ledger too, in case the debug log was cleared.
+        val fromLedger = dao.autoPaymentsSince(since).map { entry ->
+            SeenTransaction(
+                reference = TransactionRef.extract(entry.rawText),
+                amount = entry.delta.absolute,
+                direction = if (entry.delta.isNegative) Direction.DEBIT else Direction.CREDIT,
+                at = entry.createdAt,
+            )
+        }
+
+        return fromLog + fromLedger
+    }
 
     suspend fun currentBalance(): Paise = Paise(dao.totalPaise())
 
@@ -165,5 +199,10 @@ class BalanceRepository(
         } else {
             dao.touchReconciledAt(timestamp)
         }
+    }
+
+    companion object {
+        /** Debug-log outcomes for duplicates start with this, so they count as "seen". */
+        const val DUPLICATE_OUTCOME_PREFIX = "Duplicate"
     }
 }
